@@ -9,6 +9,8 @@
 #include <cxl/mailbox.h>
 #include <cxlmem.h>
 
+#define MOCK_ACCEL_DPA_CAPACITY SZ_1G
+
 struct mock_cxl_accel {
 	struct cxl_dev_state cxlds;
 	struct cxl_memdev *cxlmd;
@@ -19,6 +21,103 @@ struct mock_cxl_accel {
  * region operations of the accelerators from contending with each other.
  */
 static DEFINE_MUTEX(mock_accel_region_lock);
+
+static int mock_accel_check_range(struct cxl_memdev *cxlmd,
+				  struct range *range, u64 size)
+{
+	if (range->start > range->end || range_len(range) != size) {
+		dev_err(&cxlmd->dev, "invalid HPA range %pra (expected %llu bytes)\n",
+			range, size);
+		return -ERANGE;
+	}
+	return 0;
+}
+
+static int mock_accel_expect_empty(struct cxl_memdev *cxlmd)
+{
+	struct range range = { };
+	int rc;
+
+	rc = devm_cxl_attach_mem_region(cxlmd, &range);
+	if (rc != -ENXIO) {
+		dev_err(&cxlmd->dev, "empty attach returned %d (expected -ENXIO)\n", rc);
+		return -EINVAL;
+	}
+	if (range_len(&range)) {
+		dev_err(&cxlmd->dev, "empty attach returned nonempty range %pra\n", &range);
+		return -ERANGE;
+	}
+	return 0;
+}
+
+static int mock_accel_create_region(struct cxl_memdev *cxlmd, u64 size,
+				    struct range *range)
+{
+	int rc;
+
+	rc = devm_cxl_create_ram_region(cxlmd, size);
+	if (rc)
+		return dev_err_probe(&cxlmd->dev, rc, "region creation failed\n");
+	rc = devm_cxl_attach_mem_region(cxlmd, range);
+	if (rc)
+		return dev_err_probe(&cxlmd->dev, rc, "region attach failed\n");
+	return mock_accel_check_range(cxlmd, range, size);
+}
+
+static int mock_accel_release_region(struct cxl_memdev *cxlmd)
+{
+	struct cxl_dev_state *cxlds = cxlmd->cxlds;
+	int rc;
+
+	rc = cxl_release_mem_region(cxlmd);
+	if (rc)
+		return dev_err_probe(&cxlmd->dev, rc, "region release failed\n");
+	if (!device_is_registered(&cxlmd->dev) || cxlmd->cxlds != cxlds ||
+	    resource_size(&cxlds->dpa_res) != MOCK_ACCEL_DPA_CAPACITY ||
+	    cxl_part_size(cxlds, CXL_PARTMODE_RAM) != MOCK_ACCEL_DPA_CAPACITY) {
+		dev_err(&cxlmd->dev, "region release changed memdev or capacity pool\n");
+		return -EINVAL;
+	}
+	return mock_accel_expect_empty(cxlmd);
+}
+
+static int mock_accel_cycle_regions(struct cxl_memdev *cxlmd, u64 size,
+				    struct range *range)
+{
+	int rc;
+
+	for (int i = 0; i < 2; i++) {
+		rc = mock_accel_release_region(cxlmd);
+		if (rc)
+			return rc;
+		/* Test a partial mapping, then restore the size used on reprobe. */
+		rc = mock_accel_create_region(cxlmd, i ? size : SZ_256M, range);
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+
+static struct cxl_memdev *mock_accel_register(struct cxl_dev_state *cxlds,
+					      int id, u64 size, struct range *range)
+{
+	struct cxl_memdev *cxlmd;
+	int rc;
+
+	/* Keep the firmware-configured accelerator on the legacy API. */
+	if (id == 0)
+		return devm_cxl_probe_mem(cxlds, range);
+	cxlmd = devm_cxl_register_mem(cxlds);
+	if (IS_ERR(cxlmd))
+		return cxlmd;
+	rc = devm_cxl_attach_mem_region(cxlmd, range);
+	if (rc == -ENXIO) {
+		if (range_len(range))
+			return ERR_PTR(-ERANGE);
+		rc = mock_accel_create_region(cxlmd, size, range);
+	}
+	return rc ? ERR_PTR(rc) : cxlmd;
+}
 
 static int cxl_mock_accel_probe(struct platform_device *pdev)
 {
@@ -39,39 +138,21 @@ static int cxl_mock_accel_probe(struct platform_device *pdev)
 
 	cxlds = &cxl_accel->cxlds;
 	cxlds->media_ready = true;
-	rc = cxl_set_capacity(cxlds, SZ_1G);
+	rc = cxl_set_capacity(cxlds, MOCK_ACCEL_DPA_CAPACITY);
 	if (rc)
 		return rc;
 
 	guard(mutex)(&mock_accel_region_lock);
-	/* Keep the firmware-configured accelerator on the legacy API. */
-	if (pdev->id == 0)
-		cxlmd = devm_cxl_probe_mem(cxlds, &mock_range);
-	else
-		cxlmd = devm_cxl_register_mem(cxlds);
+	cxlmd = mock_accel_register(cxlds, pdev->id, region_size, &mock_range);
 	if (IS_ERR(cxlmd))
 		return PTR_ERR(cxlmd);
 
-	if (pdev->id != 0) {
-		rc = devm_cxl_attach_mem_region(cxlmd, &mock_range);
-		if (rc == -ENXIO) {
-			/* The provider chooses to map half its volatile capacity. */
-			rc = devm_cxl_create_ram_region(cxlmd, region_size);
-			if (rc)
-				return rc;
-			rc = devm_cxl_attach_mem_region(cxlmd, &mock_range);
-		}
-		if (rc)
-			return rc;
-	}
-
-	if (mock_range.start > mock_range.end ||
-	    range_len(&mock_range) != region_size) {
-		dev_err(dev,
-			"accelerator%d returned invalid HPA range %pra (expected %llu bytes)\n",
-			pdev->id, &mock_range, region_size);
-		return -ERANGE;
-	}
+	rc = mock_accel_check_range(cxlmd, &mock_range, region_size);
+	if (rc)
+		return rc;
+	rc = mock_accel_cycle_regions(cxlmd, region_size, &mock_range);
+	if (rc)
+		return rc;
 	cxl_accel->cxlmd = cxlmd;
 
 	dev_dbg(dev, "Probed mock accelerator with range %pra\n", &mock_range);

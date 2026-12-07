@@ -94,9 +94,9 @@ static struct platform_device *cxl_mem_finer_gran[NR_CXL_FINER_GRAN_DPORTS];
  * to be replayed as if firmware had provided the region at enumeration
  * time.
  *
- * Entries are keyed by a stable port identity (port->uport_dev) combined
- * with the decoder id. Decoder state is saved at initialization and
- * updated on commit and reset.
+ * Entries are keyed by a stable port identity combined with the decoder
+ * id, see cxld_registry_index(). Decoder state is saved at initialization
+ * and updated on commit and reset.
  *
  * On re-enumeration mock_init_hdm_decoder() consults this registry to
  * restore enabled decoders. Disabled decoders are reinitialized to a
@@ -1127,8 +1127,12 @@ static int map_targets(struct device *dev, void *data)
  * in cxl_test, so use that as the port identity and pack the local decoder
  * id into the low bits.
  *
+ * The exception is an endpoint whose memdev belongs to a provider driver.
+ * Detaching that memdev unbinds the provider, and the next bind allocates a
+ * new memdev. Identify those endpoints by the provider's device instead.
+ *
  * The key is formed as:
- *     ((unsigned long)port->uport_dev << 4) | cxld->id
+ *     ((unsigned long)identity << 4) | cxld->id
  *
  * The low bits hold the decoder id (which must fit in 4 bits) while
  * the remaining bits identify the upstream port. This key is only used
@@ -1137,10 +1141,14 @@ static int map_targets(struct device *dev, void *data)
 static unsigned long cxld_registry_index(struct cxl_decoder *cxld)
 {
 	struct cxl_port *port = to_cxl_port(cxld->dev.parent);
+	struct device *dev = port->uport_dev;
+
+	if (is_cxl_endpoint(port) && to_cxl_memdev(dev)->attach)
+		dev = dev->parent;
 
 	dev_WARN_ONCE(&port->dev, cxld->id >= 16,
 		      "decoder id:%d out of range\n", cxld->id);
-	return (((unsigned long)port->uport_dev) << 4) | cxld->id;
+	return (((unsigned long)dev) << 4) | cxld->id;
 }
 
 struct cxl_test_decoder {
@@ -1508,6 +1516,16 @@ static enum cxld_init_type get_decoder_init_type(struct cxl_decoder *cxld,
 	    cxld->id == 0)
 		return MOCK_DECODER_INIT_TYPE2_MANUAL;
 
+	/*
+	 * Firmware configures the first accelerator ahead of every enumeration,
+	 * so a mapping released by an earlier bind does not stay released. Only
+	 * preserved programming takes precedence over the firmware mapping.
+	 */
+	if (found_td && type2_test && is_endpoint_decoder(&cxld->dev) &&
+	    pdev->id == 0 && cxld->id == 0 &&
+	    !(found_td->cxled.cxld.flags & CXL_DECODER_F_ENABLE))
+		found_td = NULL;
+
 	if (found_td)
 		return MOCK_DECODER_INIT_SAVED;
 
@@ -1604,7 +1622,11 @@ static void mock_init_hdm_type2_cxled(struct cxl_endpoint_decoder *cxled,
 	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 
-	WARN_ON_ONCE(!cxld_registry_new(cxld));
+	/* An entry already exists when firmware replaces a released mapping. */
+	if (cxld_registry_find(cxld))
+		cxld_registry_update(cxld);
+	else
+		WARN_ON_ONCE(!cxld_registry_new(cxld));
 	/*
 	 * Now that endpoint decoder is set up, walk up the hierarchy
 	 * and setup the root port decoder targeting @cxlmd.
