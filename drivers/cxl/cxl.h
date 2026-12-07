@@ -363,6 +363,7 @@ enum cxl_decoder_type {
  *              dport id is 8bit, CFMWS interleave targets are 32bits.
  * @commit: device/decoder-type specific callback to commit settings to hw
  * @reset: device/decoder-type specific callback to reset hw settings
+ * @reset_prepare: fallibly stop decode without releasing configuration or accounting
 */
 struct cxl_decoder {
 	struct device dev;
@@ -376,6 +377,7 @@ struct cxl_decoder {
 	u32 target_map[CXL_DECODER_MAX_INTERLEAVE];
 	int (*commit)(struct cxl_decoder *cxld);
 	void (*reset)(struct cxl_decoder *cxld);
+	int (*reset_prepare)(struct cxl_decoder *cxld);
 };
 
 /*

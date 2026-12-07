@@ -4,6 +4,7 @@
 #include <linux/unaligned.h>
 #include <linux/device.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 
 #include "cxlmem.h"
 #include "core.h"
@@ -320,11 +321,15 @@ static void cxl_dpa_release(void *cxled)
 	__cxl_dpa_release(cxled);
 }
 
-/*
- * Must be called from context that will not race port device
- * unregistration, like decoder sysfs attribute methods
+/**
+ * cxl_dpa_release_locked() - Release a prevalidated decoder DPA allocation
+ * @cxled: Endpoint decoder with allocated DPA
+ *
+ * Caller must hold cxl_rwsem.dpa for write, synchronize against port device
+ * unregistration, and ensure the allocation is safe to release in DPA order.
+ * This removes the devm action without invoking its locking callback.
  */
-static void devm_cxl_dpa_release(struct cxl_endpoint_decoder *cxled)
+void cxl_dpa_release_locked(struct cxl_endpoint_decoder *cxled)
 {
 	struct cxl_port *port = cxled_to_port(cxled);
 
@@ -649,7 +654,7 @@ int cxl_dpa_free(struct cxl_endpoint_decoder *cxled)
 		return -EBUSY;
 	}
 
-	devm_cxl_dpa_release(cxled);
+	cxl_dpa_release_locked(cxled);
 	return 0;
 }
 
@@ -998,6 +1003,70 @@ void cxl_port_commit_reap(struct cxl_decoder *cxld)
 }
 EXPORT_SYMBOL_NS_GPL(cxl_port_commit_reap, "CXL");
 
+static int cxld_reset_status(u32 ctrl)
+{
+	if (ctrl == U32_MAX)
+		return -ENXIO;
+	if (ctrl & CXL_HDM_DECODER0_CTRL_LOCK)
+		return -EPERM;
+	return 0;
+}
+
+static u32 cxld_read_reset_ctrl(void __iomem *ctrl_addr, bool *commit_error)
+{
+	u32 ctrl = readl(ctrl_addr);
+
+	if (ctrl != U32_MAX && (ctrl & CXL_HDM_DECODER0_CTRL_COMMIT_ERROR))
+		*commit_error = true;
+	return ctrl;
+}
+
+/*
+ * Quiesce decode without releasing configuration or software ownership. The
+ * caller must hold the region write lock across prepare of all selected
+ * decoders and only then reset them. On failure, retain ownership: clearing
+ * COMMIT may already have disabled decode, so the old mapping is not restored.
+ * Use the same 20ms timeout budget as commit, with sleepable 1ms polling.
+ * Preserve evidence of COMMIT_ERROR, but still attempt decommit before
+ * reporting it: clearing COMMIT can also clear the error indication.
+ */
+static int cxl_decoder_reset_prepare(struct cxl_decoder *cxld)
+{
+	struct cxl_port *port = to_cxl_port(cxld->dev.parent);
+	struct cxl_hdm *cxlhdm = dev_get_drvdata(&port->dev);
+	void __iomem *ctrl_addr = cxlhdm->regs.hdm_decoder +
+		CXL_HDM_DECODER0_CTRL_OFFSET(cxld->id);
+	bool commit_error = false;
+	u32 ctrl;
+	int rc, status;
+
+	lockdep_assert_held_write(&cxl_rwsem.region);
+
+	if (cxld->flags & CXL_DECODER_F_LOCK)
+		return -EPERM;
+
+	ctrl = cxld_read_reset_ctrl(ctrl_addr, &commit_error);
+	status = cxld_reset_status(ctrl);
+	if (status)
+		return status;
+
+	if (ctrl & CXL_HDM_DECODER0_CTRL_COMMIT)
+		writel(ctrl & ~CXL_HDM_DECODER0_CTRL_COMMIT, ctrl_addr);
+
+	rc = read_poll_timeout(cxld_read_reset_ctrl, ctrl,
+			       cxld_reset_status(ctrl) ||
+			       !(ctrl & (CXL_HDM_DECODER0_CTRL_COMMIT |
+					 CXL_HDM_DECODER0_CTRL_COMMITTED)),
+			       1000, COMMIT_TIMEOUT_MS * 1000, false,
+			       ctrl_addr, &commit_error);
+	status = cxld_reset_status(ctrl);
+	if (status)
+		return status;
+	if (rc)
+		return rc;
+	return commit_error ? -EIO : 0;
+}
+
 static void cxl_decoder_reset(struct cxl_decoder *cxld)
 {
 	struct cxl_port *port = to_cxl_port(cxld->dev.parent);
@@ -1058,6 +1127,7 @@ static int cxl_setup_hdm_decoder_from_dvsec(
 	cxld->target_type = CXL_DECODER_HOSTONLYMEM;
 	cxld->commit = NULL;
 	cxld->reset = NULL;
+	cxld->reset_prepare = NULL;
 	cxld->hpa_range = info->dvsec_range[which];
 
 	/*
@@ -1127,6 +1197,7 @@ static int init_hdm_decoder(struct cxl_port *port, struct cxl_decoder *cxld,
 	committed = !!(ctrl & CXL_HDM_DECODER0_CTRL_COMMITTED);
 	cxld->commit = cxl_decoder_commit;
 	cxld->reset = cxl_decoder_reset;
+	cxld->reset_prepare = cxl_decoder_reset_prepare;
 
 	if (!committed)
 		size = 0;
