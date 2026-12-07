@@ -4,6 +4,7 @@
 #include <linux/platform_device.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/sizes.h>
 #include <cxl/mailbox.h>
 #include <cxlmem.h>
@@ -12,6 +13,12 @@ struct mock_cxl_accel {
 	struct cxl_dev_state cxlds;
 	struct cxl_memdev *cxlmd;
 };
+
+/*
+ * Region operations do not wait for a busy root decoder. Keep the probe-time
+ * region operations of the accelerators from contending with each other.
+ */
+static DEFINE_MUTEX(mock_accel_region_lock);
 
 static int cxl_mock_accel_probe(struct platform_device *pdev)
 {
@@ -36,6 +43,7 @@ static int cxl_mock_accel_probe(struct platform_device *pdev)
 	if (rc)
 		return rc;
 
+	guard(mutex)(&mock_accel_region_lock);
 	/* Keep the firmware-configured accelerator on the legacy API. */
 	if (pdev->id == 0)
 		cxlmd = devm_cxl_probe_mem(cxlds, &mock_range);

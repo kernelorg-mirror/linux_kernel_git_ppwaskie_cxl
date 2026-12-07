@@ -549,7 +549,10 @@ Description:
 		a BIOS or platform dependent configuration. Regions created as
 		locked are never permitted to be destroyed. Resets to participating
 		decoders will not result in a region destroy and will not free the
-		decoder resources.
+		decoder resources. A region owned by an accelerator (CXL Type-2)
+		driver is also reported as locked: userspace cannot reconfigure
+		or destroy it, but that driver may release it when no BIOS,
+		platform or decoder lock applies.
 
 
 What:		/sys/bus/cxl/devices/regionZ/mode

@@ -532,8 +532,8 @@ struct cxl_region_params {
 /*
  * Indicate whether this region is locked due to 1 or more decoders that have
  * been locked. The approach of all or nothing is taken with regard to the
- * locked attribute. CXL_REGION_F_NEEDS_RESET should not be set if this flag is
- * set.
+ * locked attribute. Provider-owned regions may also need a fallible reset while
+ * retaining this flag to exclude userspace configuration.
  */
 #define CXL_REGION_F_LOCK 2
 

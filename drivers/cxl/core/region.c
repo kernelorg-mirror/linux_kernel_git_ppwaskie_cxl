@@ -262,27 +262,14 @@ static int cxl_region_invalidate_memregion(struct cxl_region *cxlr)
 
 	if (!cxlr->params.res)
 		return -ENXIO;
-	cpu_cache_invalidate_memregion(cxlr->params.res->start,
-				       resource_size(cxlr->params.res));
-	return 0;
+	return cpu_cache_invalidate_memregion(cxlr->params.res->start,
+					     resource_size(cxlr->params.res));
 }
 
-static void cxl_region_decode_reset(struct cxl_region *cxlr, int count)
+static void __cxl_region_decode_reset(struct cxl_region *cxlr, int count)
 {
 	struct cxl_region_params *p = &cxlr->params;
 	int i;
-
-	/* Provider ownership must not suppress reset of software-created regions. */
-	if (test_bit(CXL_REGION_F_LOCK, &cxlr->flags) &&
-	    test_bit(CXL_REGION_F_AUTO, &cxlr->flags))
-		return;
-
-	/*
-	 * Before region teardown attempt to flush, evict any data cached for
-	 * this region, or scream loudly about missing arch / platform support
-	 * for CXL teardown.
-	 */
-	cxl_region_invalidate_memregion(cxlr);
 
 	for (i = count - 1; i >= 0; i--) {
 		struct cxl_endpoint_decoder *cxled = p->targets[i];
@@ -316,6 +303,22 @@ endpoint_reset:
 
 	/* all decoders associated with this region have been torn down */
 	clear_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags);
+}
+
+static void cxl_region_decode_reset(struct cxl_region *cxlr, int count)
+{
+	/* Provider ownership must not suppress reset of software-created regions. */
+	if (test_bit(CXL_REGION_F_LOCK, &cxlr->flags) &&
+	    test_bit(CXL_REGION_F_AUTO, &cxlr->flags))
+		return;
+
+	/*
+	 * Before region teardown attempt to flush, evict any data cached for
+	 * this region, or scream loudly about missing arch / platform support
+	 * for CXL teardown.
+	 */
+	cxl_region_invalidate_memregion(cxlr);
+	__cxl_region_decode_reset(cxlr, count);
 }
 
 static int commit_decoder(struct cxl_decoder *cxld)
@@ -4456,6 +4459,363 @@ static int first_mapped_decoder(struct device *dev, const void *data)
 	return 0;
 }
 
+static int cxl_provider_region_supported(struct cxl_region *cxlr,
+					 struct cxl_memdev *cxlmd)
+{
+	if (cxlr->provider != cxlmd)
+		return -EPERM;
+	if (cxlr->cxlrd->cxlsd.cxld.flags & CXL_DECODER_F_LOCK)
+		return -EPERM;
+	if (cxlr->type != CXL_DECODER_DEVMEM || cxlr->mode != CXL_PARTMODE_RAM)
+		return -EOPNOTSUPP;
+	if (cxl_root_decoder_is_bi(cxlr->cxlrd) || cxlr->params.cache_size ||
+	    test_bit(CXL_REGION_F_NORMALIZED_ADDRESSING, &cxlr->flags))
+		return -EOPNOTSUPP;
+	if (cxlr->cxlrd->dead)
+		return -ENXIO;
+	return 0;
+}
+
+static int cxl_provider_target_valid(struct cxl_region *cxlr,
+				     struct cxl_endpoint_decoder *cxled)
+{
+	struct cxl_region_params *p = &cxlr->params;
+
+	if (p->state < CXL_CONFIG_ACTIVE || !p->res)
+		return -ENXIO;
+	if (p->nr_targets != 1 || p->interleave_ways != 1)
+		return -EOPNOTSUPP;
+	if (p->targets[0] != cxled || cxled->pos != 0)
+		return -ENXIO;
+	return 0;
+}
+
+static int cxl_provider_decoder_ready(struct cxl_decoder *cxld)
+{
+	struct cxl_port *port = to_cxl_port(cxld->dev.parent);
+	int expected = port->commit_end + !(cxld->flags & CXL_DECODER_F_ENABLE);
+
+	if (!cxld->reset || !cxld->reset_prepare)
+		return -EOPNOTSUPP;
+	if (cxld->flags & CXL_DECODER_F_LOCK)
+		return -EPERM;
+	if (cxld->id != expected)
+		return -EBUSY;
+	return 0;
+}
+
+static struct cxl_port *cxl_provider_host_port(struct cxl_port *endpoint)
+{
+	struct cxl_port *host = to_cxl_port(endpoint->dev.parent);
+
+	if (is_cxl_root(host))
+		return ERR_PTR(-EOPNOTSUPP);
+	if (!is_cxl_root(to_cxl_port(host->dev.parent)))
+		return ERR_PTR(-EOPNOTSUPP);
+	return host;
+}
+
+static struct cxl_decoder *cxl_provider_host_decoder(struct cxl_region *cxlr,
+						     struct cxl_endpoint_decoder *cxled)
+{
+	struct cxl_port *host = cxl_provider_host_port(cxled_to_port(cxled));
+	struct cxl_region_ref *cxl_rr;
+
+	if (IS_ERR(host))
+		return ERR_CAST(host);
+	cxl_rr = cxl_rr_load(host, cxlr);
+	if (!cxl_rr)
+		return ERR_PTR(-ENXIO);
+	if (cxl_rr->nr_eps != 1 || cxl_rr->nr_targets != 1)
+		return ERR_PTR(-EBUSY);
+	return cxl_rr->decoder;
+}
+
+static struct cxl_decoder *
+cxl_provider_validate_path(struct cxl_region *cxlr,
+			   struct cxl_endpoint_decoder *cxled)
+{
+	struct cxl_memdev *cxlmd = cxled_to_memdev(cxled);
+	struct cxl_port *endpoint = cxled_to_port(cxled);
+	struct cxl_decoder *host;
+	int rc;
+
+	lockdep_assert_held_write(&cxl_rwsem.region);
+	lockdep_assert_held(&cxl_rwsem.dpa);
+	rc = cxl_provider_region_supported(cxlr, cxlmd);
+	if (rc)
+		return ERR_PTR(rc);
+	rc = cxl_provider_target_valid(cxlr, cxled);
+	if (rc)
+		return ERR_PTR(rc);
+	if (!cxled->dpa_res || cxled->cxld.id != endpoint->hdm_end)
+		return ERR_PTR(-EBUSY);
+	host = cxl_provider_host_decoder(cxlr, cxled);
+	if (IS_ERR(host))
+		return host;
+	rc = cxl_provider_decoder_ready(host);
+	if (rc)
+		return ERR_PTR(rc);
+	rc = cxl_provider_decoder_ready(&cxled->cxld);
+	return rc ? ERR_PTR(rc) : host;
+}
+
+static int cxl_provider_decode_commit(struct cxl_region *cxlr)
+{
+	struct cxl_endpoint_decoder *cxled = cxlr->params.targets[0];
+	struct cxl_decoder *host = cxl_provider_host_decoder(cxlr, cxled);
+	int rc;
+
+	if (IS_ERR(host))
+		return PTR_ERR(host);
+	/* Failed programming is retained until the owner's acknowledged rollback. */
+	rc = commit_decoder(&cxled->cxld);
+	if (rc)
+		return rc;
+	return commit_decoder(host);
+}
+
+/* Caller pins both bindings and retains all resources until every ACK succeeds. */
+static int cxl_provider_detach_region(struct cxl_region *cxlr,
+				      struct cxl_endpoint_decoder *cxled)
+{
+	struct cxl_decoder *host;
+	struct cxl_region *detach;
+	int rc;
+
+	lockdep_assert_held_write(&cxl_rwsem.region);
+	lockdep_assert_held_write(&cxl_rwsem.dpa);
+	host = cxl_provider_validate_path(cxlr, cxled);
+	if (IS_ERR(host))
+		return PTR_ERR(host);
+	set_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags);
+	rc = cxl_region_invalidate_memregion(cxlr);
+	if (rc)
+		return rc;
+	rc = host->reset_prepare(host);
+	if (rc)
+		return rc;
+	rc = cxled->cxld.reset_prepare(&cxled->cxld);
+	if (rc)
+		return rc;
+
+	clear_bit(CXL_REGION_F_AUTO, &cxlr->flags);
+	__cxl_region_decode_reset(cxlr, 1);
+	/* The last target detach drops the switch decoder's region reference. */
+	cxl_region_teardown_targets(cxlr);
+	cxlr->params.state = CXL_CONFIG_ACTIVE;
+	detach = __cxl_decoder_detach(cxlr, cxled, 0, DETACH_ONLY);
+	if (!detach) {
+		set_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags);
+		return -ENXIO;
+	}
+	put_device(&detach->dev);
+	cxl_dpa_release_locked(cxled);
+	return 0;
+}
+
+static void cxl_provider_remove_region_action(struct cxl_port *endpoint,
+					      struct cxl_region *cxlr)
+{
+	if (!devm_is_action_added(&endpoint->dev, endpoint_unregister_region, cxlr))
+		return;
+	devm_remove_action(&endpoint->dev, endpoint_unregister_region, cxlr);
+	put_device(&cxlr->dev);
+}
+
+static int count_mapped_decoders(struct device *dev, void *data)
+{
+	int *count = data;
+
+	if (first_mapped_decoder(dev, NULL))
+		(*count)++;
+	return 0;
+}
+
+struct cxl_provider_region_lookup {
+	struct cxl_memdev *provider;
+	struct device *region;
+};
+
+static int cxl_provider_collect_region(struct device *dev, void *data)
+{
+	struct cxl_provider_region_lookup *ctx = data;
+	struct cxl_root_decoder *cxlrd;
+	struct cxl_region *cxlr;
+	unsigned long index;
+	int rc;
+
+	if (!is_root_decoder(dev))
+		return 0;
+	cxlrd = to_cxl_root_decoder(dev);
+	ACQUIRE(mutex_try, regions_lock)(&cxlrd->regions_lock);
+	if ((rc = ACQUIRE_ERR(mutex_try, &regions_lock)))
+		return rc;
+	xa_for_each(&cxlrd->regions, index, cxlr) {
+		if (cxlr->provider != ctx->provider)
+			continue;
+		if (ctx->region)
+			return -EOPNOTSUPP;
+		ctx->region = get_device(&cxlr->dev);
+	}
+	return 0;
+}
+
+static int cxl_provider_find_region(struct cxl_port *endpoint, struct device **region)
+{
+	struct cxl_memdev *cxlmd = to_cxl_memdev(endpoint->uport_dev);
+	struct cxl_provider_region_lookup ctx = { .provider = cxlmd };
+	int rc;
+
+	if (cxlmd->cxlds->type != CXL_DEVTYPE_DEVMEM)
+		return 0;
+	struct cxl_root *root __free(put_cxl_root) = find_cxl_root(endpoint);
+	if (!root)
+		return -ENODEV;
+	rc = device_for_each_child(&root->port.dev, &ctx, cxl_provider_collect_region);
+	if (rc) {
+		put_device(ctx.region);
+		return rc;
+	}
+	*region = ctx.region;
+	return 0;
+}
+
+static int cxl_provider_decoder_in_use(struct device *dev, void *unused)
+{
+	struct cxl_endpoint_decoder *cxled;
+
+	if (!is_endpoint_decoder(dev))
+		return 0;
+	cxled = to_cxl_endpoint_decoder(dev);
+	if (!cxled_empty(cxled))
+		return 1;
+	if (!(cxled->cxld.flags & CXL_DECODER_F_ENABLE))
+		return 0;
+
+	/* An enumerated zero-size firmware decoder does not map any HPA. */
+	return cxled->state != CXL_DECODER_STATE_AUTO || !cxled->dpa_res ||
+		range_len(&cxled->cxld.hpa_range);
+}
+
+static int cxl_provider_unmapped_status(struct cxl_port *endpoint, struct device *region)
+{
+	if (region)
+		return -EAGAIN;
+	return device_for_each_child(&endpoint->dev, NULL, cxl_provider_decoder_in_use) ?
+		-EAGAIN : 0;
+}
+
+static struct device *cxl_provider_find_mapped_decoder(struct cxl_port *endpoint)
+{
+	struct device *decoder;
+	int count = 0;
+
+	lockdep_assert_held(&cxl_rwsem.region);
+	device_for_each_child(&endpoint->dev, &count, count_mapped_decoders);
+	if (!count)
+		return NULL;
+	if (count != 1)
+		return ERR_PTR(-EOPNOTSUPP);
+	decoder = device_find_child(&endpoint->dev, NULL, first_mapped_decoder);
+	return decoder ?: ERR_PTR(-EIO);
+}
+
+static int cxl_provider_lookup_region(struct cxl_port *endpoint,
+				      struct device **decoder, struct device **region)
+{
+	struct cxl_endpoint_decoder *cxled;
+	struct device *dev;
+	int rc;
+
+	rc = cxl_provider_find_region(endpoint, region);
+	if (rc)
+		return rc;
+	guard(rwsem_read)(&cxl_rwsem.region);
+	guard(rwsem_read)(&cxl_rwsem.dpa);
+	dev = cxl_provider_find_mapped_decoder(endpoint);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	if (!dev)
+		return cxl_provider_unmapped_status(endpoint, *region);
+	*decoder = dev;
+	cxled = to_cxl_endpoint_decoder(*decoder);
+	if (*region && *region != &cxled->cxld.region->dev)
+		return -EPERM;
+	if (!*region)
+		*region = get_device(&cxled->cxld.region->dev);
+	return 0;
+}
+
+static bool cxl_provider_port_active(struct cxl_port *port)
+{
+	return port->dev.driver && !port->dead;
+}
+
+static int cxl_provider_release_locked(struct cxl_port *endpoint)
+{
+	struct cxl_endpoint_decoder *cxled;
+	struct cxl_region *cxlr;
+	struct cxl_root_decoder *cxlrd;
+	int rc;
+	struct device *decoder __free(put_device) = NULL;
+	struct device *region __free(put_device) = NULL;
+
+	rc = cxl_provider_lookup_region(endpoint, &decoder, &region);
+	if (rc || !region)
+		return rc;
+	cxled = to_cxl_endpoint_decoder(decoder);
+	cxlr = to_cxl_region(region);
+	cxlrd = cxlr->cxlrd;
+	ACQUIRE(mutex_try, regions_lock)(&cxlrd->regions_lock);
+	if ((rc = ACQUIRE_ERR(mutex_try, &regions_lock)))
+		return rc;
+	scoped_guard(rwsem_write, &cxl_rwsem.region) {
+		guard(rwsem_write)(&cxl_rwsem.dpa);
+		rc = PTR_ERR_OR_ZERO(cxl_provider_validate_path(cxlr, cxled));
+		if (rc)
+			return rc;
+		set_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags);
+		cxlr->params.state = CXL_CONFIG_RESET_PENDING;
+	}
+	device_release_driver(&cxlr->dev);
+	scoped_guard(rwsem_write, &cxl_rwsem.region) {
+		guard(rwsem_write)(&cxl_rwsem.dpa);
+		rc = cxl_provider_detach_region(cxlr, cxled);
+	}
+	if (rc)
+		return rc;
+	cxl_provider_remove_region_action(endpoint, cxlr);
+	unregister_region(cxlr);
+	return 0;
+}
+
+int cxl_memdev_release_region(struct cxl_memdev *cxlmd)
+{
+	struct cxl_port *endpoint = cxlmd->endpoint;
+	struct cxl_port *host;
+	int rc;
+
+	device_lock_assert(&cxlmd->dev);
+	if (IS_ERR_OR_NULL(endpoint))
+		return -ENXIO;
+	ACQUIRE(device_try, ep_lock)(&endpoint->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &ep_lock)))
+		return rc;
+	if (!cxl_provider_port_active(endpoint))
+		return -ENXIO;
+	host = cxl_provider_host_port(endpoint);
+	if (IS_ERR(host))
+		return PTR_ERR(host);
+	ACQUIRE(device_try, host_lock)(&host->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &host_lock)))
+		return rc;
+	if (!cxl_provider_port_active(host))
+		return -ENXIO;
+	return cxl_provider_release_locked(endpoint);
+}
+EXPORT_SYMBOL_FOR_MODULES(cxl_memdev_release_region, "cxl_mem");
+
 static int match_free_endpoint_decoder(struct device *dev, const void *data)
 {
 	struct cxl_port *port = to_cxl_port(dev->parent);
@@ -4482,31 +4842,72 @@ static int match_free_endpoint_decoder(struct device *dev, const void *data)
 						  check_commit_order);
 }
 
+static int cxl_provider_setup_target(struct cxl_region *cxlr,
+				     struct cxl_endpoint_decoder *cxled, u64 size)
+{
+	int rc;
+
+	rc = set_interleave_ways(cxlr, 1);
+	if (rc)
+		return rc;
+	rc = set_interleave_granularity(cxlr,
+					cxlr->cxlrd->cxlsd.cxld.interleave_granularity);
+	if (rc)
+		return rc;
+	rc = alloc_hpa(cxlr, size);
+	if (rc)
+		return rc;
+	guard(rwsem_read)(&cxl_rwsem.dpa);
+	rc = cxl_region_attach(cxlr, cxled, 0);
+	if (rc)
+		return rc;
+	return PTR_ERR_OR_ZERO(cxl_provider_validate_path(cxlr, cxled));
+}
+
+static void cxl_provider_detach_uncommitted(struct cxl_region *cxlr,
+					    struct cxl_endpoint_decoder *cxled)
+{
+	struct cxl_region *detach;
+
+	guard(rwsem_write)(&cxl_rwsem.dpa);
+	if (cxlr->params.state == CXL_CONFIG_ACTIVE)
+		cxl_region_teardown_targets(cxlr);
+	detach = __cxl_decoder_detach(cxlr, cxled, 0, DETACH_ONLY);
+	if (detach)
+		put_device(&detach->dev);
+	cxl_dpa_release_locked(cxled);
+}
+
+static struct device *cxl_provider_find_free_decoder(struct cxl_port *endpoint)
+{
+	struct device *dev;
+
+	dev = device_find_child(&endpoint->dev, NULL, first_mapped_decoder);
+	if (dev) {
+		put_device(dev);
+		return ERR_PTR(-EBUSY);
+	}
+	guard(rwsem_read)(&cxl_rwsem.dpa);
+	dev = device_find_child(&endpoint->dev, NULL, match_free_endpoint_decoder);
+	return dev ?: ERR_PTR(-ENOSPC);
+}
+
 static int cxl_configure_ram_region(struct cxl_region *cxlr,
 				    struct cxl_memdev *cxlmd, u64 size)
 {
 	struct cxl_port *endpoint = cxlmd->endpoint;
 	struct cxl_endpoint_decoder *cxled;
 	struct cxl_decoder *cxld;
-	struct cxl_region *detach;
 	struct device *dev;
 	struct range hpa_range;
-	int part, ways, granularity, pos, rc;
+	int part, ways, granularity, pos, rc, reset_rc;
 
 	down_write(&cxl_rwsem.region);
 
-	dev = device_find_child(&endpoint->dev, NULL, first_mapped_decoder);
-	if (dev) {
-		rc = -EBUSY;
-		goto out;
-	}
-
-	down_read(&cxl_rwsem.dpa);
-	dev = device_find_child(&endpoint->dev, NULL,
-				match_free_endpoint_decoder);
-	up_read(&cxl_rwsem.dpa);
-	if (!dev) {
-		rc = -ENOSPC;
+	dev = cxl_provider_find_free_decoder(endpoint);
+	if (IS_ERR(dev)) {
+		rc = PTR_ERR(dev);
+		dev = NULL;
 		goto out;
 	}
 
@@ -4525,41 +4926,39 @@ static int cxl_configure_ram_region(struct cxl_region *cxlr,
 	if (rc)
 		goto restore;
 
-	rc = set_interleave_ways(cxlr, 1);
-	if (rc)
-		goto free_dpa;
-	rc = set_interleave_granularity(cxlr,
-					cxlr->cxlrd->cxlsd.cxld.interleave_granularity);
-	if (rc)
-		goto free_dpa;
-	rc = alloc_hpa(cxlr, size);
-	if (rc)
-		goto free_dpa;
-
-	down_read(&cxl_rwsem.dpa);
-	rc = cxl_region_attach(cxlr, cxled, 0);
-	up_read(&cxl_rwsem.dpa);
-	if (rc)
-		goto detach;
-	rc = cxl_region_commit(cxlr);
+	rc = cxl_provider_setup_target(cxlr, cxled, size);
 	if (rc)
 		goto detach;
 
-	/* Added after DPA reservation so decode is reset before DPA release. */
+	/* Nothing has been programmed if invalidation fails. */
+	rc = cxl_region_invalidate_memregion(cxlr);
+	if (rc)
+		goto detach;
+
+	/* Install cleanup before programming can leave a retained failed region. */
 	get_device(&cxlr->dev);
 	rc = devm_add_action(&endpoint->dev, endpoint_unregister_region, cxlr);
-	if (!rc)
+	if (rc) {
+		put_device(&cxlr->dev);
+		goto detach;
+	}
+	rc = cxl_provider_decode_commit(cxlr);
+	if (!rc) {
+		cxlr->params.state = CXL_CONFIG_COMMIT;
 		goto out;
-	put_device(&cxlr->dev);
+	}
 
+	scoped_guard(rwsem_write, &cxl_rwsem.dpa)
+		reset_rc = cxl_provider_detach_region(cxlr, cxled);
+	if (reset_rc) {
+		set_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags);
+		rc = reset_rc;
+		goto out;
+	}
+	cxl_provider_remove_region_action(endpoint, cxlr);
+	goto restore;
 detach:
-	down_read(&cxl_rwsem.dpa);
-	detach = __cxl_decoder_detach(cxlr, cxled, 0, DETACH_ONLY);
-	if (detach)
-		put_device(&detach->dev);
-	up_read(&cxl_rwsem.dpa);
-free_dpa:
-	cxl_dpa_free(cxled);
+	cxl_provider_detach_uncommitted(cxlr, cxled);
 restore:
 	down_write(&cxl_rwsem.dpa);
 	cxled->part = part;
@@ -4580,57 +4979,81 @@ struct cxl_ram_region_context {
 	int rc;
 };
 
+static bool cxl_provider_window_geometry(struct cxl_root_decoder *cxlrd,
+					 struct cxl_port *endpoint)
+{
+	struct cxl_switch_decoder *cxlsd = &cxlrd->cxlsd;
+
+	return cxlsd->cxld.interleave_ways == 1 && cxlsd->nr_targets == 1 &&
+		cxlsd->target[0] && cxlsd->target[0]->dport_dev == endpoint->host_bridge;
+}
+
+static bool cxl_provider_window_caps(struct cxl_root_decoder *cxlrd)
+{
+	unsigned long caps = CXL_DECODER_F_RAM | CXL_DECODER_F_DEVMEM;
+	struct cxl_decoder *cxld = &cxlrd->cxlsd.cxld;
+
+	return (cxld->flags & caps) == caps && cxlrd->res && !cxlrd->cache_size &&
+		!cxl_root_decoder_is_bi(cxlrd) &&
+		!(cxld->flags & (CXL_DECODER_F_LOCK | CXL_DECODER_F_NORMALIZED_ADDRESSING));
+}
+
+static struct cxl_region *cxl_provider_alloc_region(struct cxl_root_decoder *cxlrd,
+						    struct cxl_memdev *cxlmd)
+{
+	struct cxl_region *cxlr;
+
+	do {
+		cxlr = __create_region(cxlrd, CXL_PARTMODE_RAM,
+				       atomic_read(&cxlrd->region_id), CXL_DECODER_DEVMEM,
+				       cxlmd);
+	} while (IS_ERR(cxlr) && PTR_ERR(cxlr) == -EBUSY);
+	return cxlr;
+}
+
+static int cxl_provider_create_in_window(struct cxl_root_decoder *cxlrd,
+					 struct cxl_ram_region_context *ctx)
+{
+	struct cxl_region *cxlr = cxl_provider_alloc_region(cxlrd, ctx->cxlmd);
+	int rc;
+
+	if (IS_ERR(cxlr))
+		return PTR_ERR(cxlr);
+	rc = cxl_configure_ram_region(cxlr, ctx->cxlmd, ctx->size);
+	if (!rc)
+		return 0;
+	if (!test_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags))
+		unregister_region(cxlr);
+	return rc;
+}
+
 static int create_memdev_ram_region(struct device *dev, void *data)
 {
 	struct cxl_ram_region_context *ctx = data;
 	struct cxl_port *endpoint = ctx->cxlmd->endpoint;
 	struct cxl_root_decoder *cxlrd;
-	struct cxl_switch_decoder *cxlsd;
-	struct cxl_decoder *cxld;
-	struct cxl_region *cxlr;
-	enum cxl_decoder_type type;
-	unsigned long caps;
+	int rc;
 
 	if (!is_root_decoder(dev))
 		return 0;
-
 	cxlrd = to_cxl_root_decoder(dev);
-	cxlsd = &cxlrd->cxlsd;
-	cxld = &cxlsd->cxld;
-	type = ctx->cxlmd->cxlds->type == CXL_DEVTYPE_CLASSMEM ?
-		CXL_DECODER_HOSTONLYMEM : CXL_DECODER_DEVMEM;
-	caps = CXL_DECODER_F_RAM | (type == CXL_DECODER_DEVMEM ?
-		CXL_DECODER_F_DEVMEM : CXL_DECODER_F_HOSTONLY);
-	if ((cxld->flags & caps) != caps || cxld->interleave_ways != 1 ||
-	    cxlsd->nr_targets != 1 || !cxlsd->target[0] ||
-	    cxlsd->target[0]->dport_dev != endpoint->host_bridge ||
-	    !cxlrd->res || cxlrd->cache_size ||
-	    (cxld->flags & CXL_DECODER_F_NORMALIZED_ADDRESSING))
+	if (!cxl_provider_window_caps(cxlrd))
+		return 0;
+	if (!cxl_provider_window_geometry(cxlrd, endpoint))
 		return 0;
 
-	guard(mutex)(&cxlrd->regions_lock);
-	do {
-		cxlr = __create_region(cxlrd, CXL_PARTMODE_RAM,
-				       atomic_read(&cxlrd->region_id), type,
-				       type == CXL_DECODER_DEVMEM ? ctx->cxlmd : NULL);
-	} while (IS_ERR(cxlr) && PTR_ERR(cxlr) == -EBUSY);
-	if (IS_ERR(cxlr)) {
-		ctx->rc = PTR_ERR(cxlr);
-		return ctx->rc == -ENXIO ? 0 : ctx->rc;
+	ACQUIRE(mutex_try, regions_lock)(&cxlrd->regions_lock);
+	if ((rc = ACQUIRE_ERR(mutex_try, &regions_lock))) {
+		ctx->rc = rc;
+		return rc;
 	}
-
-	ctx->rc = cxl_configure_ram_region(cxlr, ctx->cxlmd, ctx->size);
-	if (!ctx->rc)
-		return 1;
-
-	/* Region unregistration acquires cxl_rwsem.region internally. */
-	unregister_region(cxlr);
-
-	/* Retry HPA window exhaustion; endpoint and DPA failures are terminal. */
-	return ctx->rc == -ERANGE ? 0 : ctx->rc;
+	ctx->rc = cxl_provider_create_in_window(cxlrd, ctx);
+	if (ctx->rc == -ERANGE)
+		return 0;
+	return ctx->rc ?: 1;
 }
 
-int cxl_memdev_create_ram_region(struct cxl_memdev *cxlmd, u64 size)
+static int cxl_provider_create_locked(struct cxl_memdev *cxlmd, u64 size)
 {
 	struct cxl_port *endpoint = cxlmd->endpoint;
 	struct cxl_ram_region_context ctx = {
@@ -4642,19 +5065,45 @@ int cxl_memdev_create_ram_region(struct cxl_memdev *cxlmd, u64 size)
 	device_lock_assert(&cxlmd->dev);
 	if (!size || !IS_ALIGNED(size, SZ_256M))
 		return -EINVAL;
-	if (IS_ERR_OR_NULL(endpoint))
-		return -ENXIO;
+	struct device *decoder __free(put_device) = NULL;
+	struct device *region __free(put_device) = NULL;
+	int rc = cxl_provider_lookup_region(endpoint, &decoder, &region);
 
-	guard(device)(&endpoint->dev);
-	if (!endpoint->dev.driver || endpoint->dead)
-		return -ENXIO;
-
+	if (rc)
+		return rc;
+	if (region)
+		return -EBUSY;
 	struct cxl_root *root __free(put_cxl_root) = find_cxl_root(endpoint);
 	if (!root)
 		return -ENXIO;
 
 	device_for_each_child(&root->port.dev, &ctx, create_memdev_ram_region);
 	return ctx.rc;
+}
+
+int cxl_memdev_create_ram_region(struct cxl_memdev *cxlmd, u64 size)
+{
+	struct cxl_port *endpoint = cxlmd->endpoint;
+	struct cxl_port *host;
+	int rc;
+
+	device_lock_assert(&cxlmd->dev);
+	if (IS_ERR_OR_NULL(endpoint))
+		return -ENXIO;
+	ACQUIRE(device_try, ep_lock)(&endpoint->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &ep_lock)))
+		return rc;
+	if (!cxl_provider_port_active(endpoint))
+		return -ENXIO;
+	host = cxl_provider_host_port(endpoint);
+	if (IS_ERR(host))
+		return PTR_ERR(host);
+	ACQUIRE(device_try, host_lock)(&host->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &host_lock)))
+		return rc;
+	if (!cxl_provider_port_active(host))
+		return -ENXIO;
+	return cxl_provider_create_locked(cxlmd, size);
 }
 EXPORT_SYMBOL_FOR_MODULES(cxl_memdev_create_ram_region, "cxl_mem");
 
@@ -4720,73 +5169,89 @@ int devm_cxl_setup_region_cleanup(struct cxl_port *endpoint)
 }
 EXPORT_SYMBOL_FOR_MODULES(devm_cxl_setup_region_cleanup, "cxl_port");
 
-/* Caller holds the memdev lock; attach to a single mapped decoder. */
+static int cxl_provider_attach_range(struct cxl_region *cxlr, struct range *hpa_range)
+{
+	struct cxl_region_params *p = &cxlr->params;
+
+	if (test_bit(CXL_REGION_F_NEEDS_RESET, &cxlr->flags))
+		return -EIO;
+	if (p->state < CXL_CONFIG_COMMIT)
+		return -EAGAIN;
+	if (p->nr_targets != 1)
+		return -EOPNOTSUPP;
+	if (!p->res)
+		return -EIO;
+	*hpa_range = (struct range) { p->res->start, p->res->end };
+	return 0;
+}
+
+static int cxl_provider_add_region_action(struct cxl_port *endpoint,
+					  struct cxl_region *cxlr)
+{
+	int rc;
+
+	if (devm_is_action_added(&endpoint->dev, endpoint_unregister_region, cxlr))
+		return 0;
+	get_device(&cxlr->dev);
+	rc = devm_add_action(&endpoint->dev, endpoint_unregister_region, cxlr);
+	if (rc)
+		put_device(&cxlr->dev);
+	return rc;
+}
+
+static int cxl_provider_attach_mapped(struct cxl_memdev *cxlmd,
+				      struct range *hpa_range)
+{
+	struct cxl_port *endpoint = cxlmd->endpoint;
+	struct cxl_region *cxlr;
+	int rc;
+
+	guard(rwsem_read)(&cxl_rwsem.region);
+	guard(rwsem_read)(&cxl_rwsem.dpa);
+	struct device *decoder = cxl_provider_find_mapped_decoder(endpoint);
+
+	if (IS_ERR(decoder))
+		return PTR_ERR(decoder);
+	if (!decoder)
+		return -ENXIO;
+	struct device *dev __free(put_device) = decoder;
+
+	cxlr = to_cxl_endpoint_decoder(dev)->cxld.region;
+	if (cxlr->provider && cxlr->provider != cxlmd)
+		return -EPERM;
+	rc = cxl_provider_add_region_action(endpoint, cxlr);
+	if (rc)
+		return rc;
+	return cxl_provider_attach_range(cxlr, hpa_range);
+}
+
+/* Caller holds the memdev lock; absence is distinct from incomplete discovery. */
 int cxl_memdev_attach_region(struct cxl_memdev *cxlmd, struct range *hpa_range)
 {
 	struct cxl_port *endpoint = cxlmd->endpoint;
-	struct cxl_endpoint_decoder *cxled;
-	struct cxl_region *cxlr;
+	struct device *region __free(put_device) = NULL;
 	int rc;
 
 	device_lock_assert(&cxlmd->dev);
 	if (IS_ERR_OR_NULL(endpoint))
-		return -ENXIO;
+		return -ENODEV;
+	ACQUIRE(device_try, ep_lock)(&endpoint->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &ep_lock)))
+		return rc;
+	if (!cxl_provider_port_active(endpoint))
+		return -ENODEV;
 
-	/* hold endpoint lock to setup autoremove of the region */
-	guard(device)(&endpoint->dev);
-	if (!endpoint->dev.driver || endpoint->dead)
-		return -ENXIO;
+	rc = cxl_provider_attach_mapped(cxlmd, hpa_range);
+	if (rc != -ENXIO)
+		return rc;
 
-	scoped_guard(rwsem_read, &cxl_rwsem.region) {
-		guard(rwsem_read)(&cxl_rwsem.dpa);
-
-		struct device *dev __free(put_device) =
-			device_find_child(&endpoint->dev, NULL,
-					  first_mapped_decoder);
-		if (!dev) {
-			dev_dbg(cxlmd->cxlds->dev,
-				"no region found for memdev %s\n",
-				dev_name(&cxlmd->dev));
-			return -ENXIO;
-		}
-
-		cxled = to_cxl_endpoint_decoder(dev);
-		cxlr = cxled->cxld.region;
-		if (cxlr->params.state < CXL_CONFIG_COMMIT) {
-			dev_dbg(cxlmd->cxlds->dev,
-				"region %s not committed for memdev %s\n",
-				dev_name(&cxlr->dev), dev_name(&cxlmd->dev));
-			return -ENXIO;
-		}
-
-		if (cxlr->params.nr_targets > 1) {
-			dev_dbg(cxlmd->cxlds->dev,
-				"Only attach to local non-interleaved region\n");
-			return -ENXIO;
-		}
-		if (!cxlr->params.res)
-			return -ENXIO;
-
-		/* Only teardown regions that pass validation, ignore the rest. */
-		if (!devm_is_action_added(&endpoint->dev,
-					  endpoint_unregister_region, cxlr)) {
-			get_device(&cxlr->dev);
-			rc = devm_add_action(&endpoint->dev,
-					     endpoint_unregister_region, cxlr);
-			if (rc)
-				break;
-		}
-
-		*hpa_range = (struct range) {
-			.start = cxlr->params.res->start,
-			.end = cxlr->params.res->end,
-		};
-		return 0;
-	}
-
-	/* devm_add_action() failed; teardown needs the region write lock. */
-	endpoint_unregister_region(cxlr);
-	return rc;
+	/* Search for orphaned regions only when no decoder is associated. */
+	rc = cxl_provider_find_region(endpoint, &region);
+	if (rc)
+		return rc;
+	guard(rwsem_read)(&cxl_rwsem.region);
+	guard(rwsem_read)(&cxl_rwsem.dpa);
+	return cxl_provider_unmapped_status(endpoint, region) ?: -ENXIO;
 }
 EXPORT_SYMBOL_FOR_MODULES(cxl_memdev_attach_region, "cxl_mem");
 
