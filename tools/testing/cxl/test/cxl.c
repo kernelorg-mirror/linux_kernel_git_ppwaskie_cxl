@@ -3042,7 +3042,7 @@ static void cxl_type2_topo_exit(void)
 	host_bridges_remove();
 }
 
-static int cxl_type2_topo_init(void)
+static int __init cxl_type2_topo_init(void)
 {
 	int rc;
 
@@ -3068,7 +3068,7 @@ static void cxl_type3_topo_exit(void)
 	host_bridges_remove();
 }
 
-static int cxl_type3_topo_init(void)
+static int __init cxl_type3_topo_init(void)
 {
 	int rc;
 
@@ -3120,7 +3120,7 @@ static void cxl_topo_exit(void)
 	cxl_type3_topo_exit();
 }
 
-static int cxl_topo_init(void)
+static int __init cxl_topo_init(void)
 {
 	if (finer_gran_regions)
 		return cxl_finer_gran_topo_init();
