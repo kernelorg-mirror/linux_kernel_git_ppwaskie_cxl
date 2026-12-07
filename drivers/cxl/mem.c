@@ -229,6 +229,10 @@ EXPORT_SYMBOL_NS_GPL(devm_cxl_add_classdev, "CXL");
  *
  * The parent of the resulting device and the devm context for allocations is
  * @cxlds->dev. Returns the registered memdev or an ERR_PTR() on failure.
+ *
+ * The caller must fail its probe when this fails, without registering again:
+ * a failed registration may leave a detach pending that unbinds the driver of
+ * @cxlds->dev.
  */
 struct cxl_memdev *devm_cxl_register_mem(struct cxl_dev_state *cxlds)
 {
@@ -244,7 +248,8 @@ EXPORT_SYMBOL_NS_GPL(devm_cxl_register_mem, "CXL");
 
 /**
  * devm_cxl_create_ram_region - Create a provider-owned RAM region
- * @cxlmd: provider-owned memdev returned by devm_cxl_register_mem()
+ * @cxlmd: provider-owned memdev from devm_cxl_register_mem() or
+ *	   devm_cxl_probe_mem()
  * @size: requested region size in bytes, a nonzero multiple of 256 MiB
  *
  * Reserve @size bytes of volatile DPA and HPA, establish a single-target
@@ -252,30 +257,78 @@ EXPORT_SYMBOL_NS_GPL(devm_cxl_register_mem, "CXL");
  * not consume the device's entire capacity or replace an existing region.
  * Obtain the resulting HPA range separately with devm_cxl_attach_mem_region().
  *
- * Requires an unused programmable endpoint decoder and a compatible
- * non-interleaved root window without normalized addressing or an extended
- * linear cache. Persistent memory provisioning is outside this helper.
+ * Requires unused programmable host and endpoint decoders in commit order,
+ * and a compatible non-interleaved root window without fixed configuration,
+ * normalized addressing, Back-Invalidate or an extended linear cache.
+ * Persistent memory provisioning is outside this helper.
  *
- * The region is removed and its software-programmed decoders are reset when
- * the endpoint detaches. Failure unwinds the new allocations and leaves the
- * memdev registered. Returns zero on success or a negative errno.
+ * Only direct-attached DEVMEM providers are supported. The caller must quiesce
+ * its consumers before region operations. On programming failure, allocations
+ * are released only after decode-stop acknowledgment; otherwise a failed region
+ * is retained and must be released before another creation attempt.
+ *
+ * Returns zero on success or a negative errno. A retained failed region is not
+ * usable. Forced device/driver removal is outside this bound-owner guarantee.
  */
 int devm_cxl_create_ram_region(struct cxl_memdev *cxlmd, u64 size)
 {
-	if (!cxlmd->attach || !size)
-		return -EINVAL;
+	int rc;
 
-	guard(device)(&cxlmd->dev);
+	if (!cxlmd || !cxlmd->attach || !size)
+		return -EINVAL;
+	ACQUIRE(device_try, devlock)(&cxlmd->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &devlock)))
+		return rc;
 	if (!cxlmd->dev.driver || !cxlmd->cxlds)
 		return -ENXIO;
+	if (cxlmd->cxlds->type != CXL_DEVTYPE_DEVMEM)
+		return -EOPNOTSUPP;
 
 	return cxl_memdev_create_ram_region(cxlmd, size);
 }
 EXPORT_SYMBOL_NS_GPL(devm_cxl_create_ram_region, "CXL");
 
 /**
+ * cxl_release_mem_region - Release a quiesced provider's single RAM region
+ * @cxlmd: provider-owned memdev from devm_cxl_register_mem() or
+ *	   devm_cxl_probe_mem()
+ *
+ * Stop the direct host/endpoint decoder path before releasing its targets and
+ * HPA/DPA reservations. This also explicitly hands off an adopted AUTO mapping.
+ * The memdev, capacity pool and platform root window remain registered.
+ * Both decoders must be programmable and last in commit order, with the
+ * endpoint decoder last in DPA allocation order. Firmware-fixed and
+ * Back-Invalidate windows cannot be released by this helper.
+ *
+ * The provider must quiesce consumers before calling. On reset or invalidation
+ * failure the region and allocations remain reserved, not necessarily usable.
+ * Retry release after resolving the error; do not unbind/remove drivers or PCI
+ * devices as a substitute. Forced CXL mem/port or PCI removal cannot be vetoed.
+ *
+ * Return: zero on success or when already empty, otherwise a negative errno.
+ */
+int cxl_release_mem_region(struct cxl_memdev *cxlmd)
+{
+	int rc;
+
+	if (!cxlmd || !cxlmd->attach)
+		return -EINVAL;
+	ACQUIRE(device_try, devlock)(&cxlmd->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &devlock)))
+		return rc;
+	if (!cxlmd->dev.driver || !cxlmd->cxlds)
+		return -ENXIO;
+	if (cxlmd->cxlds->type != CXL_DEVTYPE_DEVMEM)
+		return -EOPNOTSUPP;
+
+	return cxl_memdev_release_region(cxlmd);
+}
+EXPORT_SYMBOL_NS_GPL(cxl_release_mem_region, "CXL");
+
+/**
  * devm_cxl_attach_mem_region - Attach a registered memdev to its region
- * @cxlmd: provider-owned memdev returned by devm_cxl_register_mem()
+ * @cxlmd: provider-owned memdev from devm_cxl_register_mem() or
+ *	   devm_cxl_probe_mem()
  * @hpa_range: CXL.mem physical address range result
  *
  * Attach to an existing committed, single-target region. This does not create
@@ -283,22 +336,27 @@ EXPORT_SYMBOL_NS_GPL(devm_cxl_create_ram_region, "CXL");
  * range without adding another cleanup action. Failure leaves the memdev
  * registered so that the provider can decide how to proceed.
  *
- * The region is removed when the endpoint detaches. Returns zero on success or
- * a negative errno; @hpa_range is empty on failure.
+ * The region is removed when the endpoint detaches. Returns zero on success,
+ * -ENXIO only when no mapped region exists, or another negative errno for an
+ * unavailable/incomplete/failed region. @hpa_range is empty on failure.
  */
 int devm_cxl_attach_mem_region(struct cxl_memdev *cxlmd,
 			       struct range *hpa_range)
 {
+	int rc;
+
 	if (!hpa_range)
 		return -EINVAL;
 	*hpa_range = DEFINE_RANGE(0, -1);
 
-	if (!cxlmd->attach)
+	if (!cxlmd || !cxlmd->attach)
 		return -EINVAL;
 
-	guard(device)(&cxlmd->dev);
+	ACQUIRE(device_try, devlock)(&cxlmd->dev);
+	if ((rc = ACQUIRE_ERR(device_try, &devlock)))
+		return rc;
 	if (!cxlmd->dev.driver || !cxlmd->cxlds)
-		return -ENXIO;
+		return -ENODEV;
 
 	return cxl_memdev_attach_region(cxlmd, hpa_range);
 }
@@ -322,7 +380,9 @@ static int cxl_probe_mem_region(struct cxl_memdev *cxlmd)
  * (hardware CXL link down, or software platform CXL root not attached).
  *
  * Failure to probe the memdev and/or setup a region for the memdev
- * results in this function failing.
+ * results in this function failing. The caller must then fail its probe
+ * without registering again: a detach that unbinds the driver of @cxlds->dev
+ * may be pending.
  *
  * The parent of the resulting device and the devm context for allocations is
  * @cxlds->dev.

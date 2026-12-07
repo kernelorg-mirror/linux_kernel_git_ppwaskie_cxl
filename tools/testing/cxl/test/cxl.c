@@ -1167,6 +1167,7 @@ static struct cxl_test_decoder *cxld_registry_find(struct cxl_decoder *cxld)
 	} while (0)
 
 static int mock_decoder_commit(struct cxl_decoder *cxld);
+static int mock_decoder_reset_prepare(struct cxl_decoder *cxld);
 static void mock_decoder_reset(struct cxl_decoder *cxld);
 static void init_disabled_mock_decoder(struct cxl_decoder *cxld);
 
@@ -1179,6 +1180,7 @@ static void cxld_copy(struct cxl_decoder *a, struct cxl_decoder *b)
 	a->target_type = b->target_type;
 	a->flags = b->flags;
 	a->commit = mock_decoder_commit;
+	a->reset_prepare = mock_decoder_reset_prepare;
 	a->reset = mock_decoder_reset;
 }
 
@@ -1333,6 +1335,15 @@ static int mock_decoder_commit(struct cxl_decoder *cxld)
 	return 0;
 }
 
+static int mock_decoder_reset_prepare(struct cxl_decoder *cxld)
+{
+	if (cxld->flags & CXL_DECODER_F_LOCK)
+		return -EPERM;
+
+	/* Mock decode stops immediately; reset releases software ownership. */
+	return 0;
+}
+
 static void mock_decoder_reset(struct cxl_decoder *cxld)
 {
 	struct cxl_port *port = to_cxl_port(cxld->dev.parent);
@@ -1391,6 +1402,7 @@ static void init_disabled_mock_decoder(struct cxl_decoder *cxld)
 	cxld->target_type = CXL_DECODER_HOSTONLYMEM;
 	cxld->flags = 0;
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 
 	if (is_switch_decoder(&cxld->dev)) {
@@ -1421,6 +1433,7 @@ static void default_mock_decoder(struct cxl_decoder *cxld)
 	cxld->interleave_granularity = 256;
 	cxld->target_type = CXL_DECODER_HOSTONLYMEM;
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 
 	WARN_ON_ONCE(!cxld_registry_new(cxld));
@@ -1456,6 +1469,7 @@ static void size_zero_mock_decoder_ep(struct cxl_decoder *cxld, u64 base)
 	/* decoder[0] reserved [0, size/2), empty decoders sit at that watermark */
 	devm_cxl_dpa_reserve(cxled, mock_auto_region_size / 2, 0, 0);
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 }
 
@@ -1468,6 +1482,7 @@ static void size_zero_mock_decoder_sw(struct cxl_decoder *cxld, u64 base,
 	cxld->interleave_granularity = 4096;
 	cxld->hpa_range = DEFINE_RANGE(base, base - 1);
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 }
 
@@ -1586,6 +1601,7 @@ static void mock_init_hdm_type2_cxled(struct cxl_endpoint_decoder *cxled,
 	devm_cxl_dpa_reserve(cxled, 0,
 			     mock_auto_region_size / cxld->interleave_ways, 0);
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 
 	WARN_ON_ONCE(!cxld_registry_new(cxld));
@@ -1616,6 +1632,7 @@ static void mock_init_hdm_type2_cxled(struct cxl_endpoint_decoder *cxled,
 		.end = base + mock_auto_region_size - 1,
 	};
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 
 	/*
@@ -1683,6 +1700,7 @@ static void mock_init_hdm_type3_cxled(struct cxl_endpoint_decoder *cxled,
 	devm_cxl_dpa_reserve(cxled, 0,
 			     mock_auto_region_size / cxld->interleave_ways, 0);
 	cxld->commit = mock_decoder_commit;
+	cxld->reset_prepare = mock_decoder_reset_prepare;
 	cxld->reset = mock_decoder_reset;
 
 	WARN_ON_ONCE(!cxld_registry_new(cxld));
@@ -1736,6 +1754,7 @@ static void mock_init_hdm_type3_cxled(struct cxl_endpoint_decoder *cxled,
 			.end = base + mock_auto_region_size - 1,
 		};
 		cxld->commit = mock_decoder_commit;
+		cxld->reset_prepare = mock_decoder_reset_prepare;
 		cxld->reset = mock_decoder_reset;
 
 		/*
