@@ -208,6 +208,8 @@ static ssize_t uuid_store(struct device *dev, struct device_attribute *attr,
 	uuid_t temp;
 	ssize_t rc;
 
+	if (cxlr->provider)
+		return -EPERM;
 	if (len != UUID_STRING_LEN + 1)
 		return -EINVAL;
 
@@ -481,6 +483,8 @@ static ssize_t commit_store(struct device *dev, struct device_attribute *attr,
 	bool commit;
 	ssize_t rc;
 
+	if (cxlr->provider)
+		return -EPERM;
 	rc = kstrtobool(buf, &commit);
 	if (rc)
 		return rc;
@@ -594,6 +598,8 @@ static ssize_t interleave_ways_store(struct device *dev,
 	int val;
 	int rc;
 
+	if (cxlr->provider)
+		return -EPERM;
 	rc = kstrtoint(buf, 0, &val);
 	if (rc)
 		return rc;
@@ -660,6 +666,8 @@ static ssize_t interleave_granularity_store(struct device *dev,
 	struct cxl_region *cxlr = to_cxl_region(dev);
 	int rc, val;
 
+	if (cxlr->provider)
+		return -EPERM;
 	rc = kstrtoint(buf, 0, &val);
 	if (rc)
 		return rc;
@@ -802,6 +810,8 @@ static ssize_t size_store(struct device *dev, struct device_attribute *attr,
 	u64 val;
 	int rc;
 
+	if (cxlr->provider)
+		return -EPERM;
 	rc = kstrtou64(buf, 0, &val);
 	if (rc)
 		return rc;
@@ -2715,10 +2725,13 @@ static int detach_target(struct cxl_region *cxlr, int pos)
 	return cxl_decoder_detach(cxlr, NULL, pos, DETACH_ONLY);
 }
 
-static size_t store_targetN(struct cxl_region *cxlr, const char *buf, int pos,
-			    size_t len)
+static ssize_t store_targetN(struct cxl_region *cxlr, const char *buf, int pos,
+			     size_t len)
 {
 	int rc;
+
+	if (cxlr->provider)
+		return -EPERM;
 
 	if (sysfs_streq(buf, "\n"))
 		rc = detach_target(cxlr, pos);
@@ -2846,6 +2859,8 @@ static void cxl_region_release(struct device *dev)
 
 	memregion_free(cxlr->id);
 out:
+	if (cxlr->provider)
+		put_device(&cxlr->provider->dev);
 	put_device(dev->parent);
 	kfree(cxlr);
 }
@@ -3038,6 +3053,7 @@ void kill_regions(struct cxl_root_decoder *cxlrd)
  * @id: memregion id to create, or memregion_free() on failure
  * @mode: mode for the endpoint decoders of this region
  * @type: select whether this is an expander or accelerator (type-2 or type-3)
+ * @provider: optional owner, pinned before the region becomes visible
  *
  * This is the second step of region initialization. Regions exist within an
  * address space which is mapped by a @cxlrd.
@@ -3048,7 +3064,8 @@ void kill_regions(struct cxl_root_decoder *cxlrd)
 static struct cxl_region *devm_cxl_add_region(struct cxl_root_decoder *cxlrd,
 					      int id,
 					      enum cxl_partition_mode mode,
-					      enum cxl_decoder_type type)
+					      enum cxl_decoder_type type,
+					      struct cxl_memdev *provider)
 {
 	struct cxl_port *port = to_cxl_port(cxlrd->cxlsd.cxld.dev.parent);
 	struct cxl_region *cxlr;
@@ -3060,6 +3077,11 @@ static struct cxl_region *devm_cxl_add_region(struct cxl_root_decoder *cxlrd,
 		return cxlr;
 	cxlr->mode = mode;
 	cxlr->type = type;
+	if (provider) {
+		get_device(&provider->dev);
+		cxlr->provider = provider;
+		set_bit(CXL_REGION_F_LOCK, &cxlr->flags);
+	}
 
 	dev = &cxlr->dev;
 	rc = dev_set_name(dev, "region%d", id);
@@ -3105,7 +3127,8 @@ static ssize_t create_ram_region_show(struct device *dev,
 
 static struct cxl_region *__create_region(struct cxl_root_decoder *cxlrd,
 					  enum cxl_partition_mode mode, int id,
-					  enum cxl_decoder_type target_type)
+					  enum cxl_decoder_type target_type,
+					  struct cxl_memdev *provider)
 {
 	int rc;
 
@@ -3130,7 +3153,7 @@ static struct cxl_region *__create_region(struct cxl_root_decoder *cxlrd,
 		return ERR_PTR(-EBUSY);
 	}
 
-	return devm_cxl_add_region(cxlrd, id, mode, target_type);
+	return devm_cxl_add_region(cxlrd, id, mode, target_type, provider);
 }
 
 static ssize_t create_region_store(struct device *dev, const char *buf,
@@ -3157,7 +3180,7 @@ static ssize_t create_region_store(struct device *dev, const char *buf,
 	target_type = cxl_root_decoder_is_bi(cxlrd) ?
 		CXL_DECODER_DEVMEM : CXL_DECODER_HOSTONLYMEM;
 
-	cxlr = __create_region(cxlrd, mode, id, target_type);
+	cxlr = __create_region(cxlrd, mode, id, target_type, NULL);
 	if (IS_ERR(cxlr))
 		return PTR_ERR(cxlr);
 
@@ -3215,6 +3238,8 @@ static ssize_t delete_region_store(struct device *dev,
 	cxlr = xa_load(&cxlrd->regions, id);
 	if (!cxlr || !sysfs_streq(buf, dev_name(&cxlr->dev)))
 		return -ENODEV;
+	if (cxlr->provider)
+		return -EPERM;
 
 	unregister_region(cxlr);
 
@@ -4116,7 +4141,9 @@ static struct cxl_region *construct_region(struct cxl_root_decoder *cxlrd,
 	do {
 		cxlr = __create_region(cxlrd, cxlds->part[part].mode,
 				       atomic_read(&cxlrd->region_id),
-				       cxled->cxld.target_type);
+				       cxled->cxld.target_type,
+				       cxlmd->attach && cxlds->type == CXL_DEVTYPE_DEVMEM ?
+				       cxlmd : NULL);
 	} while (IS_ERR(cxlr) && PTR_ERR(cxlr) == -EBUSY);
 
 	if (IS_ERR(cxlr)) {
@@ -4185,7 +4212,9 @@ int cxl_add_to_region(struct cxl_endpoint_decoder *cxled)
 	if (rc)
 		return rc;
 
-	attach_target(cxlr, cxled, -1, TASK_UNINTERRUPTIBLE);
+	rc = attach_target(cxlr, cxled, -1, TASK_UNINTERRUPTIBLE);
+	if (rc)
+		return rc;
 
 	scoped_guard(rwsem_read, &cxl_rwsem.region) {
 		p = &cxlr->params;
@@ -4582,7 +4611,8 @@ static int create_memdev_ram_region(struct device *dev, void *data)
 	guard(mutex)(&cxlrd->regions_lock);
 	do {
 		cxlr = __create_region(cxlrd, CXL_PARTMODE_RAM,
-				       atomic_read(&cxlrd->region_id), type);
+				       atomic_read(&cxlrd->region_id), type,
+				       type == CXL_DECODER_DEVMEM ? ctx->cxlmd : NULL);
 	} while (IS_ERR(cxlr) && PTR_ERR(cxlr) == -EBUSY);
 	if (IS_ERR(cxlr)) {
 		ctx->rc = PTR_ERR(cxlr);
@@ -4649,34 +4679,46 @@ static int unregister_memdev_region(struct device *dev, void *data)
 	return 0;
 }
 
+static int unregister_provider_regions(struct device *dev, void *data)
+{
+	struct cxl_memdev *provider = data;
+	struct cxl_root_decoder *cxlrd;
+	struct cxl_region *cxlr;
+	unsigned long index;
+
+	if (!is_root_decoder(dev))
+		return 0;
+	cxlrd = to_cxl_root_decoder(dev);
+	guard(mutex)(&cxlrd->regions_lock);
+	xa_for_each(&cxlrd->regions, index, cxlr)
+		if (cxlr->provider == provider)
+			unregister_region(cxlr);
+	return 0;
+}
+
 static void endpoint_unregister_regions(void *data)
 {
 	struct cxl_port *endpoint = data;
+	struct cxl_memdev *cxlmd = to_cxl_memdev(endpoint->uport_dev);
+	struct cxl_root *root __free(put_cxl_root) = find_cxl_root(endpoint);
 
 	device_for_each_child(&endpoint->dev, NULL, unregister_memdev_region);
+	if (root)
+		device_for_each_child(&root->port.dev, cxlmd, unregister_provider_regions);
 }
 
-int cxl_memdev_setup_region_cleanup(struct cxl_memdev *cxlmd)
+int devm_cxl_setup_region_cleanup(struct cxl_port *endpoint)
 {
-	struct cxl_port *endpoint = cxlmd->endpoint;
+	struct cxl_memdev *cxlmd = to_cxl_memdev(endpoint->uport_dev);
 
-	device_lock_assert(&cxlmd->dev);
-	if (IS_ERR_OR_NULL(endpoint))
-		return -ENXIO;
-
-	guard(device)(&endpoint->dev);
-	if (!endpoint->dev.driver || endpoint->dead)
-		return -ENXIO;
-
-	/*
-	 * Endpoint probe may discover provider-owned firmware regions even if
-	 * the provider never requests their HPA range. Run before decoder
-	 * teardown so those regions are unregistered, not just detached.
-	 */
+	device_lock_assert(&endpoint->dev);
+	if (!cxlmd->attach)
+		return 0;
+	/* Install after DPA enumeration, before any fallible region discovery. */
 	return devm_add_action_or_reset(&endpoint->dev,
 				      endpoint_unregister_regions, endpoint);
 }
-EXPORT_SYMBOL_FOR_MODULES(cxl_memdev_setup_region_cleanup, "cxl_mem");
+EXPORT_SYMBOL_FOR_MODULES(devm_cxl_setup_region_cleanup, "cxl_port");
 
 /* Caller holds the memdev lock; attach to a single mapped decoder. */
 int cxl_memdev_attach_region(struct cxl_memdev *cxlmd, struct range *hpa_range)
