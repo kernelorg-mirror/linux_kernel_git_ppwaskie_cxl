@@ -175,11 +175,8 @@ static int cxl_mem_probe(struct device *dev)
 			return rc;
 	}
 
-	if (cxlmd->attach) {
-		if (cxlmd->attach->probe)
-			rc = cxlmd->attach->probe(cxlmd);
-		else
-			rc = cxl_memdev_setup_region_cleanup(cxlmd);
+	if (cxlmd->attach && cxlmd->attach->probe) {
+		rc = cxlmd->attach->probe(cxlmd);
 		if (rc)
 			return rc;
 	}

@@ -54,10 +54,12 @@ static int discover_region(struct device *dev, void *unused)
 	 * continue to the next endpoint decoder.
 	 */
 	rc = cxl_add_to_region(cxled);
-	if (rc)
+	if (rc) {
 		dev_dbg(dev, "failed to add to region: %#llx-%#llx\n",
 			cxled->cxld.hpa_range.start, cxled->cxld.hpa_range.end);
-
+		if (cxled_to_memdev(cxled)->attach)
+			return rc;
+	}
 	return 0;
 }
 
@@ -201,13 +203,15 @@ static int cxl_endpoint_port_probe(struct cxl_port *port)
 	if (cxl_endpoint_ras_unmask(port))
 		dev_dbg(&port->dev, "failed to unmask RAS interrupts\n");
 
+	rc = devm_cxl_setup_region_cleanup(port);
+	if (rc)
+		return rc;
+
 	/*
 	 * Now that all endpoint decoders are successfully enumerated, try to
 	 * assemble regions from committed decoders
 	 */
-	device_for_each_child(&port->dev, NULL, discover_region);
-
-	return 0;
+	return device_for_each_child(&port->dev, NULL, discover_region);
 }
 
 static int cxl_port_probe(struct device *dev)

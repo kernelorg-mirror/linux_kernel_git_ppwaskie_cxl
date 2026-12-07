@@ -236,6 +236,9 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 	else
 		return -EINVAL;
 
+	if (cxled_to_memdev(cxled)->attach)
+		return -EPERM;
+
 	/* Serialize partition selection with kernel region provisioning. */
 	guard(rwsem_write)(&cxl_rwsem.region);
 
@@ -299,6 +302,9 @@ static ssize_t dpa_size_store(struct device *dev, struct device_attribute *attr,
 
 	if (!IS_ALIGNED(size, SZ_256M))
 		return -EINVAL;
+
+	if (cxled_to_memdev(cxled)->attach)
+		return -EPERM;
 
 	/* Keep the free/allocate sequence atomic against region setup. */
 	guard(rwsem_write)(&cxl_rwsem.region);

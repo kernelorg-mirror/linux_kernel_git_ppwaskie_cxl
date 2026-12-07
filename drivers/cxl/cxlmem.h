@@ -126,7 +126,7 @@ struct cxl_attach_region {
 #ifdef CONFIG_CXL_REGION
 int cxl_memdev_create_ram_region(struct cxl_memdev *cxlmd, u64 size);
 int cxl_memdev_attach_region(struct cxl_memdev *cxlmd, struct range *hpa_range);
-int cxl_memdev_setup_region_cleanup(struct cxl_memdev *cxlmd);
+int devm_cxl_setup_region_cleanup(struct cxl_port *endpoint);
 #else
 static inline int cxl_memdev_create_ram_region(struct cxl_memdev *cxlmd,
 					       u64 size)
@@ -140,7 +140,7 @@ static inline int cxl_memdev_attach_region(struct cxl_memdev *cxlmd,
 	return -EOPNOTSUPP;
 }
 
-static inline int cxl_memdev_setup_region_cleanup(struct cxl_memdev *cxlmd)
+static inline int devm_cxl_setup_region_cleanup(struct cxl_port *endpoint)
 {
 	return 0;
 }
