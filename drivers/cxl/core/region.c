@@ -4571,7 +4571,7 @@ static int create_memdev_ram_region(struct device *dev, void *data)
 	type = ctx->cxlmd->cxlds->type == CXL_DEVTYPE_CLASSMEM ?
 		CXL_DECODER_HOSTONLYMEM : CXL_DECODER_DEVMEM;
 	caps = CXL_DECODER_F_RAM | (type == CXL_DECODER_DEVMEM ?
-		CXL_DECODER_F_TYPE2 : CXL_DECODER_F_TYPE3);
+		CXL_DECODER_F_DEVMEM : CXL_DECODER_F_HOSTONLY);
 	if ((cxld->flags & caps) != caps || cxld->interleave_ways != 1 ||
 	    cxlsd->nr_targets != 1 || !cxlsd->target[0] ||
 	    cxlsd->target[0]->dport_dev != endpoint->host_bridge ||
